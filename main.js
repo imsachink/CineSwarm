@@ -11,6 +11,12 @@ let currentTorrent = null;
 let currentServer = null;
 let currentServerPort = null;
 let statsInterval = null;
+let lastDetectedCdnStream = null;
+let cdnProxyServer = null;
+let cdnProxyPort = null;
+let cdnProxyNextId = 1;
+const cdnProxyMap = new Map(); // id -> upstream URL
+const cdnProxyReverseMap = new Map(); // upstream URL -> id
 
 // High-speed tier-1 BitTorrent UDP/WSS trackers
 const TIER1_TRACKERS = [
@@ -146,6 +152,7 @@ function createWindow() {
     minWidth: 900,
     minHeight: 650,
     backgroundColor: '#090c12',
+    fullscreenable: true,
     title: 'CineSwarm Player',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
@@ -194,6 +201,45 @@ function createWindow() {
     callback({ cancel: false });
   });
 
+  // Capture playable HLS (.m3u8) / direct video stream URLs from CDN iframes for VLC playback
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+    try {
+      if (!details.webContentsId) {
+        return callback({ requestHeaders: details.requestHeaders });
+      }
+      const url = details.url;
+      const lower = url.toLowerCase();
+      if (
+        !lower.startsWith('http://127.0.0.1') &&
+        !lower.startsWith('http://localhost') &&
+        !blockedAdDomains.some(kw => lower.includes(kw))
+      ) {
+        const isHls = /\.m3u8(\?|#|$)/i.test(url) || lower.includes('master.txt') || lower.includes('playlist.m3u8');
+        const isDirectVideo = /\.(mp4|mkv|webm)(\?|#|$)/i.test(url) && !lower.includes('preview') && !lower.includes('thumb');
+        if (isHls || isDirectVideo) {
+          const headers = details.requestHeaders || {};
+          const referer = headers.Referer || headers.referer || '';
+          let origin = headers.Origin || headers.origin || '';
+          if (!origin && referer) {
+            try { origin = new URL(referer).origin; } catch {}
+          }
+          const userAgent = headers['User-Agent'] || headers['user-agent'] || '';
+          const cookie = headers.Cookie || headers.cookie || '';
+          // Prefer master playlists over sub-playlists when already captured
+          const isMaster = /master|index|playlist/i.test(lower);
+          const hadMaster = lastDetectedCdnStream && /master|index|playlist/i.test(lastDetectedCdnStream.url.toLowerCase());
+          if (!lastDetectedCdnStream || isMaster || !hadMaster) {
+            lastDetectedCdnStream = { url, referer, origin, userAgent, cookie };
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('cdn-stream-detected', { url });
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    callback({ requestHeaders: details.requestHeaders });
+  });
+
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
 }
 
@@ -218,6 +264,11 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   cleanUpStreaming();
+  if (cdnProxyServer) {
+    try { cdnProxyServer.close(); } catch (e) {}
+    cdnProxyServer = null;
+    cdnProxyPort = null;
+  }
   if (wtClient) {
     try {
       wtClient.destroy();
@@ -251,6 +302,154 @@ function cleanUpStreaming() {
     } catch (e) {}
     currentTorrent = null;
   }
+}
+
+function registerProxyUrl(absUrl, isPlaylist = false) {
+  let id = cdnProxyReverseMap.get(absUrl);
+  if (!id) {
+    // Keep map bounded to avoid unbounded memory growth across long viewing sessions
+    if (cdnProxyMap.size > 4000) {
+      cdnProxyMap.clear();
+      cdnProxyReverseMap.clear();
+    }
+    id = String(cdnProxyNextId++);
+    cdnProxyMap.set(id, absUrl);
+    cdnProxyReverseMap.set(absUrl, id);
+  }
+  const suffix = isPlaylist ? '.m3u8' : '';
+  return `http://127.0.0.1:${cdnProxyPort}/p/${id}${suffix}`;
+}
+
+function rewriteHlsPlaylist(content, baseUrl) {
+  const toProxy = (rawUrl) => {
+    const abs = new URL(rawUrl, baseUrl).toString();
+    const isSubPlaylist = /\.m3u8(\?|#|$)/i.test(abs) || /playlist|index|master/i.test(abs);
+    return registerProxyUrl(abs, isSubPlaylist);
+  };
+
+  return content.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+        try {
+          return `URI="${toProxy(uri)}"`;
+        } catch {
+          return `URI="${uri}"`;
+        }
+      });
+    }
+    try {
+      return toProxy(trimmed);
+    } catch {
+      return line;
+    }
+  }).join('\n');
+}
+
+function ensureCdnProxyServer() {
+  if (cdnProxyServer && cdnProxyPort) {
+    return Promise.resolve(cdnProxyPort);
+  }
+  return new Promise((resolve, reject) => {
+    cdnProxyServer = http.createServer(async (req, res) => {
+      try {
+        const match = (req.url || '').match(/^\/p\/(\d+)/);
+        const targetUrl = match ? cdnProxyMap.get(match[1]) : null;
+        if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+          res.writeHead(404);
+          return res.end('Stream entry not found');
+        }
+
+        const upstreamHeaders = {};
+        if (lastDetectedCdnStream && lastDetectedCdnStream.referer) {
+          upstreamHeaders['Referer'] = lastDetectedCdnStream.referer;
+        }
+        if (lastDetectedCdnStream && lastDetectedCdnStream.origin) {
+          upstreamHeaders['Origin'] = lastDetectedCdnStream.origin;
+        }
+        if (req.headers.range) {
+          upstreamHeaders['Range'] = req.headers.range;
+        }
+
+        // Use Electron's Chromium network stack (preserves TLS fingerprint, HTTP/2, and session cookies)
+        const resp = await session.defaultSession.fetch(targetUrl, {
+          method: 'GET',
+          headers: upstreamHeaders,
+          redirect: 'follow'
+        });
+
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        const looksLikePlaylist =
+          /mpegurl|m3u8/i.test(contentType) ||
+          /\.m3u8(\?|#|$)/i.test(targetUrl) ||
+          /master\.txt/i.test(targetUrl) ||
+          (req.url || '').includes('.m3u8');
+
+        console.log('[CDN Proxy]', resp.status, looksLikePlaylist ? 'HLS' : 'SEG', targetUrl.slice(0, 90));
+
+        if (!resp.ok) {
+          res.writeHead(resp.status || 502);
+          return res.end(`Upstream error ${resp.status}`);
+        }
+
+        if (looksLikePlaylist) {
+          const body = await resp.text();
+          if (body.includes('#EXTM3U')) {
+            const rewritten = rewriteHlsPlaylist(body, resp.url || targetUrl);
+            res.writeHead(200, {
+              'Content-Type': 'application/vnd.apple.mpegurl',
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'no-cache'
+            });
+            return res.end(rewritten);
+          }
+          res.writeHead(200, { 'Content-Type': contentType || 'text/plain' });
+          return res.end(body);
+        }
+
+        // Binary video segment / key / MP4 — stream directly to VLC
+        const resHeaders = { 'Access-Control-Allow-Origin': '*' };
+        ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach((h) => {
+          const val = resp.headers.get(h);
+          if (val) resHeaders[h] = val;
+        });
+
+        res.writeHead(resp.status, resHeaders);
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          let closed = false;
+          req.on('close', () => {
+            closed = true;
+            reader.cancel().catch(() => {});
+          });
+          while (!closed) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!res.write(Buffer.from(value))) {
+              await new Promise((r) => res.once('drain', r));
+            }
+          }
+          if (!closed) res.end();
+        } else {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          res.end(buf);
+        }
+      } catch (err) {
+        console.warn('[CDN Proxy] error:', err.message);
+        if (!res.headersSent) {
+          res.writeHead(502);
+          res.end('Proxy error');
+        }
+      }
+    });
+
+    cdnProxyServer.on('error', reject);
+    cdnProxyServer.listen(0, '127.0.0.1', () => {
+      cdnProxyPort = cdnProxyServer.address().port;
+      resolve(cdnProxyPort);
+    });
+  });
 }
 
 // ---------------- IPC Handlers ----------------
@@ -812,8 +1011,65 @@ ipcMain.handle('stop-stream', () => {
   return { success: true };
 });
 
-// 8. Open stream in External Media Player (e.g. VLC) - Secure execution without shell injection
-ipcMain.handle('open-external-player', (_, streamUrl) => {
+ipcMain.handle('reset-cdn-stream', () => {
+  lastDetectedCdnStream = null;
+  return { success: true };
+});
+
+function launchVlc(targetUrl, extraArgs = []) {
+  if (process.platform === 'darwin') {
+    const macVlcBin = '/Applications/VLC.app/Contents/MacOS/VLC';
+    if (fs.existsSync(macVlcBin)) {
+      const child = spawn(macVlcBin, [...extraArgs, targetUrl], { detached: true, stdio: 'ignore' });
+      child.unref();
+      child.on('error', () => spawn('open', ['-a', 'VLC', targetUrl]));
+    } else {
+      const child = spawn('open', ['-a', 'VLC', targetUrl]);
+      child.on('error', () => spawn('open', [targetUrl]));
+    }
+  } else if (process.platform === 'win32') {
+    const winVlcPaths = [
+      'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
+      'C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe'
+    ];
+    const vlcBin = winVlcPaths.find(p => fs.existsSync(p));
+    if (vlcBin) {
+      const child = spawn(vlcBin, [...extraArgs, targetUrl], { detached: true, stdio: 'ignore' });
+      child.unref();
+    } else {
+      const child = spawn('cmd.exe', ['/c', 'start', 'vlc', targetUrl]);
+      child.on('error', () => spawn('cmd.exe', ['/c', 'start', targetUrl]));
+    }
+  } else {
+    const child = spawn('vlc', [...extraArgs, targetUrl], { detached: true, stdio: 'ignore' });
+    child.unref();
+    child.on('error', () => spawn('xdg-open', [targetUrl]));
+  }
+}
+
+// 8. Open stream in External Media Player (VLC) — supports both local P2P and detected CDN streams
+ipcMain.handle('open-external-player', async (_, payload) => {
+  // CDN mode: route through local HLS reverse proxy so Origin/Referer/User-Agent/Cookies are preserved on every segment
+  if (payload && typeof payload === 'object' && payload.mode === 'cdn') {
+    if (!lastDetectedCdnStream || !lastDetectedCdnStream.url) {
+      return {
+        success: false,
+        error: 'Press Play in the video player first (wait ~2 seconds) so CineSwarm can detect the CDN stream URL, or switch to Torrent Swarm for direct VLC playback.'
+      };
+    }
+    try {
+      await ensureCdnProxyServer();
+      const isHls = /\.m3u8(\?|#|$)/i.test(lastDetectedCdnStream.url) || /master\.txt/i.test(lastDetectedCdnStream.url);
+      const localProxyUrl = registerProxyUrl(lastDetectedCdnStream.url, isHls);
+      console.log('[VLC Launch]', localProxyUrl, '->', lastDetectedCdnStream.url.slice(0, 90));
+      launchVlc(localProxyUrl);
+      return { success: true, url: localProxyUrl };
+    } catch (err) {
+      return { success: false, error: 'Failed to start local stream proxy: ' + err.message };
+    }
+  }
+
+  const streamUrl = typeof payload === 'string' ? payload : payload?.url;
   if (!streamUrl || typeof streamUrl !== 'string') return { success: false, error: 'No stream URL' };
 
   try {
@@ -825,22 +1081,6 @@ ipcMain.handle('open-external-player', (_, streamUrl) => {
     return { success: false, error: 'Malformed URL' };
   }
 
-  if (process.platform === 'darwin') {
-    const child = spawn('open', ['-a', 'VLC', streamUrl]);
-    child.on('error', () => {
-      spawn('open', [streamUrl]);
-    });
-  } else if (process.platform === 'win32') {
-    const child = spawn('cmd.exe', ['/c', 'start', 'vlc', streamUrl]);
-    child.on('error', () => {
-      spawn('cmd.exe', ['/c', 'start', streamUrl]);
-    });
-  } else {
-    const child = spawn('vlc', [streamUrl]);
-    child.on('error', () => {
-      spawn('xdg-open', [streamUrl]);
-    });
-  }
-
+  launchVlc(streamUrl);
   return { success: true };
 });

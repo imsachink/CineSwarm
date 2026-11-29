@@ -3,13 +3,17 @@
 // Recently Watched / Continue Watching with Timestamp Resume,
 // Dual CDN + P2P Torrent Streaming, and Docked Mini-Player with Pause-on-Minimize.
 
+let currentView = 'home';
 let activeStreamUrl = null;
+let cdnStreamDetected = false;
 let currentMovieTitle = '';
 let currentMovieData = null;
 let currentSearchResults = { titles: [], torrents: [] };
 let activePlayerMode = 'web'; // 'web' | 'torrent'
 let activeSeriesData = null;
 let currentSelectedSeason = 1;
+let playerSeriesData = null;
+let playerSelectedSeason = 1;
 let isPlaybackActive = false;
 let isDockedPaused = false;
 let pausedIframeSrc = null;
@@ -31,6 +35,7 @@ const resultsView = document.getElementById('resultsView');
 const playerView = document.getElementById('playerView');
 
 // Header & Search Elements
+const brandLogo = document.getElementById('brandLogo');
 const searchInput = document.getElementById('searchInput');
 const searchButton = document.getElementById('searchButton');
 const btnBackHome = document.getElementById('btnBackHome');
@@ -46,9 +51,6 @@ const heroTitle = document.getElementById('heroTitle');
 const heroOverview = document.getElementById('heroOverview');
 const btnHeroStreamFast = document.getElementById('btnHeroStreamFast');
 const btnHeroTorrent = document.getElementById('btnHeroTorrent');
-const heroPosterCard = document.getElementById('heroPosterCard');
-const heroPosterImg = document.getElementById('heroPosterImg');
-const heroPosterQuality = document.getElementById('heroPosterQuality');
 const btnHeroPrev = document.getElementById('btnHeroPrev');
 const btnHeroNext = document.getElementById('btnHeroNext');
 const heroDots = document.getElementById('heroDots');
@@ -80,6 +82,7 @@ const panelTorrents = document.getElementById('panelTorrents');
 // Player View Elements
 const btnBackToResults = document.getElementById('btnBackToResults');
 const playerMovieTitle = document.getElementById('playerMovieTitle');
+const videoWrapper = document.getElementById('videoWrapper');
 const webPlayerFrame = document.getElementById('webPlayerFrame');
 const videoPlayer = document.getElementById('videoPlayer');
 const webServerControls = document.getElementById('webServerControls');
@@ -88,6 +91,20 @@ const serverSelect = document.getElementById('serverSelect');
 const btnSwitchToTorrent = document.getElementById('btnSwitchToTorrent');
 const btnSwitchToFast = document.getElementById('btnSwitchToFast');
 const btnOpenVLC = document.getElementById('btnOpenVLC');
+const btnOpenVLCLabel = document.getElementById('btnOpenVLCLabel');
+const btnFullscreen = document.getElementById('btnFullscreen');
+const btnExitFullscreen = document.getElementById('btnExitFullscreen');
+const playerNotice = document.getElementById('playerNotice');
+
+// Below-Player CDN Series Episodes Elements
+const cdnEpisodeNav = document.getElementById('cdnEpisodeNav');
+const btnCdnPrevEp = document.getElementById('btnCdnPrevEp');
+const btnCdnNextEp = document.getElementById('btnCdnNextEp');
+const cdnEpisodesDrawer = document.getElementById('cdnEpisodesDrawer');
+const cdnEpisodesTitle = document.getElementById('cdnEpisodesTitle');
+const cdnEpisodesCount = document.getElementById('cdnEpisodesCount');
+const playerSeasonBar = document.getElementById('playerSeasonBar');
+const playerEpisodesGrid = document.getElementById('playerEpisodesGrid');
 
 // Mini-Player Dock Elements
 const miniPlayerBar = document.getElementById('miniPlayerBar');
@@ -149,6 +166,7 @@ function formatTime(sec) {
 
 // ---------------- VIEW ROUTING ----------------
 function switchView(viewName) {
+  currentView = viewName;
   homeView.classList.remove('active');
   resultsView.classList.remove('active');
   playerView.classList.remove('active');
@@ -402,19 +420,14 @@ function displayHeroItem(index) {
     heroBackdrop.style.opacity = '1';
   }, 180);
 
-  // Update Poster Card
-  if (heroPosterImg) {
-    heroPosterImg.src = item.poster || item.background || 'https://images.metahub.space/poster/small/fallback/img';
-  }
-
   heroTitle.textContent = item.title;
-  heroOverview.textContent = item.description || 'Watch now in high definition with instant 1-sec CDN stream or decentralized P2P torrent swarm.';
+  heroOverview.textContent = item.description || 'Watch in high definition via instant CDN stream or P2P torrent swarm.';
   heroRating.textContent = `★ ${item.rating || '8.8'}`;
   heroYear.textContent = item.year || '2026';
-  heroType.textContent = item.type === 'series' ? '📺 TV Series' : '🎬 Blockbuster';
+  heroType.textContent = item.type === 'series' ? 'TV Series' : 'Movie';
 
   if (heroGenres && item.genres && item.genres.length > 0) {
-    heroGenres.textContent = item.genres.slice(0, 2).join(' • ');
+    heroGenres.textContent = item.genres.slice(0, 2).join(' · ');
     heroGenres.style.display = 'inline-flex';
   } else if (heroGenres) {
     heroGenres.style.display = 'none';
@@ -430,7 +443,6 @@ function displayHeroItem(index) {
   };
 
   btnHeroStreamFast.onclick = playAction;
-  if (heroPosterCard) heroPosterCard.onclick = playAction;
 
   btnHeroTorrent.onclick = () => {
     searchInput.value = `${item.title} ${item.year || ''}`.trim();
@@ -460,8 +472,7 @@ function renderHomeCards(container, items, type) {
     card.className = 'movie-card';
 
     const isSeries = type === 'series' || item.type === 'series';
-    const tagClass = isSeries ? 'type-tag series' : 'type-tag movie';
-    const tagLabel = isSeries ? '📺 Series' : '🎬 Movie';
+    const tagLabel = isSeries ? 'Series' : 'Movie';
 
     const posterUrl = item.poster && item.poster.startsWith('http')
       ? item.poster
@@ -469,42 +480,30 @@ function renderHomeCards(container, items, type) {
 
     card.innerHTML = `
       <div class="movie-poster-wrap">
-        <img class="movie-poster" src="${escapeHtml(posterUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='https://via.placeholder.com/300x450/161b22/8b949e?text=No+Poster'" />
-        <span class="${tagClass}">${tagLabel}</span>
-        ${item.rating ? `<span class="rating-badge" style="position: absolute; bottom: 8px; left: 8px;">★ ${escapeHtml(item.rating)}</span>` : ''}
+        <img class="movie-poster" src="${escapeHtml(posterUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='https://via.placeholder.com/300x450/161a24/6b7280?text=No+Poster'" />
+        <span class="type-tag">${tagLabel}</span>
+        ${item.rating ? `<span class="poster-rating">★ ${escapeHtml(item.rating)}</span>` : ''}
+        <div class="card-play-overlay">
+          <div class="card-play-circle">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="6 3 20 12 6 21 6 3"></polygon>
+            </svg>
+          </div>
+        </div>
       </div>
       <div class="movie-info">
-        <div>
-          <div class="movie-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
-          <div class="movie-year">${escapeHtml(item.year || '')}</div>
-        </div>
-        ${isSeries
-          ? `<button class="btn-browse-series">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                <rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect>
-                <polyline points="17 2 12 7 7 2"></polyline>
-              </svg>
-              Browse Episodes
-            </button>`
-          : `<button class="btn-stream-fast">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                <polygon points="5 3 19 12 5 21 5 3"></polygon>
-              </svg>
-              ▶ Stream Fast
-            </button>`
-        }
+        <div class="movie-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+        <div class="movie-year">${escapeHtml(item.year || '')}</div>
       </div>
     `;
 
-    if (isSeries) {
-      card.querySelector('.btn-browse-series').addEventListener('click', () => {
+    card.addEventListener('click', () => {
+      if (isSeries) {
         openSeriesModal(item);
-      });
-    } else {
-      card.querySelector('.btn-stream-fast').addEventListener('click', () => {
+      } else {
         playFastWebStream(item);
-      });
-    }
+      }
+    });
 
     container.appendChild(card);
   });
@@ -518,27 +517,29 @@ function renderClassics(container, items) {
     const card = document.createElement('div');
     card.className = 'movie-card';
 
+    const posterUrl = item.poster && item.poster.startsWith('http')
+      ? item.poster
+      : 'https://images.metahub.space/poster/small/fallback/img';
+
     card.innerHTML = `
-      <div class="movie-poster-wrap" style="aspect-ratio: 16/9; background: #131926; display: flex; align-items: center; justify-content: center; position: relative;">
-        <div style="font-size: 2.2rem;">🎬</div>
-        <span class="type-tag movie" style="background: rgba(34, 197, 94, 0.85); color: #fff;">⚡ Instant P2P</span>
-        <span class="badge badge-size" style="position: absolute; bottom: 8px; right: 8px;">${escapeHtml(item.sizeFormatted)}</span>
+      <div class="movie-poster-wrap">
+        <img class="movie-poster" src="${escapeHtml(posterUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='https://via.placeholder.com/300x450/161a24/6b7280?text=P2P'" />
+        <span class="type-tag">P2P · ${escapeHtml(item.sizeFormatted)}</span>
+        <div class="card-play-overlay">
+          <div class="card-play-circle">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="6 3 20 12 6 21 6 3"></polygon>
+            </svg>
+          </div>
+        </div>
       </div>
       <div class="movie-info">
-        <div>
-          <div class="movie-title">${escapeHtml(item.title)}</div>
-          <div class="movie-year">${escapeHtml(item.description)}</div>
-        </div>
-        <button class="btn-stream-fast" style="background: linear-gradient(135deg, #10b981 0%, #059669 100%);">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="5 3 19 12 5 21 5 3"></polygon>
-          </svg>
-          ⚡ Stream P2P
-        </button>
+        <div class="movie-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+        <div class="movie-year">${escapeHtml(item.year || 'Open Movie')}</div>
       </div>
     `;
 
-    card.querySelector('button').addEventListener('click', () => {
+    card.addEventListener('click', () => {
       startTorrentStream({
         magnet: item.magnet,
         title: item.title,
@@ -672,8 +673,7 @@ function renderTitlesGrid() {
     card.className = 'movie-card';
 
     const isSeries = item.type === 'series';
-    const tagClass = isSeries ? 'type-tag series' : 'type-tag movie';
-    const tagLabel = isSeries ? '📺 TV Series' : '🎬 Movie';
+    const tagLabel = isSeries ? 'Series' : 'Movie';
 
     const posterUrl = item.poster && item.poster.startsWith('http')
       ? item.poster
@@ -681,41 +681,30 @@ function renderTitlesGrid() {
 
     card.innerHTML = `
       <div class="movie-poster-wrap">
-        <img class="movie-poster" src="${escapeHtml(posterUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='https://via.placeholder.com/300x450/161b22/8b949e?text=No+Poster'" />
-        <span class="${tagClass}">${tagLabel}</span>
+        <img class="movie-poster" src="${escapeHtml(posterUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='https://via.placeholder.com/300x450/161a24/6b7280?text=No+Poster'" />
+        <span class="type-tag">${tagLabel}</span>
+        ${item.rating ? `<span class="poster-rating">★ ${escapeHtml(item.rating)}</span>` : ''}
+        <div class="card-play-overlay">
+          <div class="card-play-circle">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="6 3 20 12 6 21 6 3"></polygon>
+            </svg>
+          </div>
+        </div>
       </div>
       <div class="movie-info">
-        <div>
-          <div class="movie-title">${escapeHtml(item.title)}</div>
-          <div class="movie-year">${escapeHtml(item.year || '')}</div>
-        </div>
-        ${isSeries
-          ? `<button class="btn-browse-series">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                <rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect>
-                <polyline points="17 2 12 7 7 2"></polyline>
-              </svg>
-              Browse Episodes
-            </button>`
-          : `<button class="btn-stream-fast">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                <polygon points="5 3 19 12 5 21 5 3"></polygon>
-              </svg>
-              ⚡ Play Instantly (1-Sec)
-            </button>`
-        }
+        <div class="movie-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+        <div class="movie-year">${escapeHtml(item.year || '')}</div>
       </div>
     `;
 
-    if (isSeries) {
-      card.querySelector('.btn-browse-series').addEventListener('click', () => {
+    card.addEventListener('click', () => {
+      if (isSeries) {
         openSeriesModal(item);
-      });
-    } else {
-      card.querySelector('.btn-stream-fast').addEventListener('click', () => {
+      } else {
         playFastWebStream(item);
-      });
-    }
+      }
+    });
 
     panelFastWeb.appendChild(card);
   });
@@ -901,6 +890,256 @@ seriesModal.addEventListener('click', (e) => {
   }
 });
 
+// ---------------- PLAYER HELPERS (VLC, FULLSCREEN, NOTICES) ----------------
+let playerNoticeTimer = null;
+function showPlayerNotice(message, durationMs = 5000) {
+  if (!playerNotice) return;
+  playerNotice.textContent = message;
+  playerNotice.style.display = 'block';
+  clearTimeout(playerNoticeTimer);
+  if (durationMs > 0) {
+    playerNoticeTimer = setTimeout(() => {
+      playerNotice.style.display = 'none';
+    }, durationMs);
+  }
+}
+
+function hidePlayerNotice() {
+  if (!playerNotice) return;
+  clearTimeout(playerNoticeTimer);
+  playerNotice.style.display = 'none';
+}
+
+function updateVlcButtonState() {
+  if (!btnOpenVLC || !btnOpenVLCLabel) return;
+  if (activePlayerMode === 'torrent') {
+    btnOpenVLC.classList.toggle('ready', Boolean(activeStreamUrl));
+    btnOpenVLCLabel.textContent = 'Open in VLC';
+  } else {
+    btnOpenVLC.classList.toggle('ready', cdnStreamDetected);
+    btnOpenVLCLabel.textContent = cdnStreamDetected ? 'Open in VLC (Ready)' : 'Open in VLC';
+  }
+}
+
+function toggleFullscreen() {
+  const target = videoWrapper || document.documentElement;
+  if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+    const req = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (req) {
+      Promise.resolve(req.call(target)).catch((err) => {
+        console.warn('Fullscreen request failed:', err);
+        showPlayerNotice('Fullscreen was blocked — try clicking inside the player or pressing F again.');
+      });
+    }
+  } else {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) {
+      Promise.resolve(exit.call(document)).catch(console.warn);
+    }
+  }
+}
+
+if (btnFullscreen) {
+  btnFullscreen.addEventListener('click', toggleFullscreen);
+}
+
+if (btnExitFullscreen) {
+  btnExitFullscreen.addEventListener('click', toggleFullscreen);
+}
+
+document.addEventListener('fullscreenchange', () => {
+  if (!btnFullscreen) return;
+  const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  btnFullscreen.title = isFs ? 'Exit Fullscreen (F)' : 'Toggle Fullscreen (F)';
+});
+
+if (window.api.onCdnStreamDetected) {
+  window.api.onCdnStreamDetected(() => {
+    if (activePlayerMode === 'web') {
+      cdnStreamDetected = true;
+      updateVlcButtonState();
+    }
+  });
+}
+
+// ---------------- BELOW-PLAYER CDN SERIES EPISODES DRAWER ----------------
+async function setupCdnEpisodesDrawer(itemData) {
+  const isSeries = itemData && (itemData.type === 'series' || (itemData.season && itemData.episode));
+  if (!isSeries || !itemData.imdbId) {
+    cdnEpisodesDrawer.style.display = 'none';
+    cdnEpisodeNav.style.display = 'none';
+    playerSeriesData = null;
+    return;
+  }
+
+  cdnEpisodesDrawer.style.display = 'flex';
+  cdnEpisodeNav.style.display = 'flex';
+  playerSelectedSeason = parseInt(itemData.season, 10) || 1;
+
+  const baseSeriesTitle = (activeSeriesData && activeSeriesData.imdbId === itemData.imdbId)
+    ? activeSeriesData.title
+    : (itemData.seriesTitle || itemData.title.split(' - S')[0]);
+
+  cdnEpisodesTitle.textContent = `${baseSeriesTitle} — Episodes`;
+
+  if (playerSeriesData && playerSeriesData.imdbId === itemData.imdbId && playerSeriesData.seasons) {
+    renderPlayerSeriesDrawer();
+    return;
+  }
+
+  if (activeSeriesData && activeSeriesData.imdbId === itemData.imdbId && activeSeriesData.seasons) {
+    playerSeriesData = {
+      imdbId: itemData.imdbId,
+      title: baseSeriesTitle,
+      poster: itemData.poster || activeSeriesData.poster,
+      background: itemData.background || activeSeriesData.background,
+      seasons: activeSeriesData.seasons
+    };
+    renderPlayerSeriesDrawer();
+    return;
+  }
+
+  playerSeasonBar.innerHTML = '';
+  playerEpisodesGrid.innerHTML = '<div class="grid-placeholder"><div class="spinner"></div><span>Loading episodes...</span></div>';
+
+  try {
+    const data = await window.api.getSeriesEpisodes(itemData.imdbId);
+    playerSeriesData = {
+      imdbId: itemData.imdbId,
+      title: (data.meta && data.meta.name) || baseSeriesTitle,
+      poster: itemData.poster || (data.meta && data.meta.poster) || '',
+      background: itemData.background || (data.meta && data.meta.background) || '',
+      seasons: data.seasons || {}
+    };
+    cdnEpisodesTitle.textContent = `${playerSeriesData.title} — Episodes`;
+    renderPlayerSeriesDrawer();
+  } catch (err) {
+    playerEpisodesGrid.innerHTML = `<div class="grid-placeholder">Failed to load episodes: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderPlayerSeriesDrawer() {
+  if (!playerSeriesData || !playerSeriesData.seasons) return;
+  const seasonKeys = Object.keys(playerSeriesData.seasons)
+    .filter(k => k !== '0')
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  if (seasonKeys.length === 0 && playerSeriesData.seasons['0']) {
+    seasonKeys.push('0');
+  }
+  if (seasonKeys.length === 0) {
+    cdnEpisodesDrawer.style.display = 'none';
+    return;
+  }
+
+  if (!playerSeriesData.seasons[playerSelectedSeason]) {
+    playerSelectedSeason = parseInt(seasonKeys[0], 10);
+  }
+
+  playerSeasonBar.innerHTML = '';
+  seasonKeys.forEach(sNum => {
+    const num = parseInt(sNum, 10);
+    const chip = document.createElement('button');
+    chip.className = `season-chip ${num === playerSelectedSeason ? 'active' : ''}`;
+    chip.textContent = sNum === '0' ? 'Specials' : `Season ${sNum}`;
+    chip.addEventListener('click', () => {
+      playerSelectedSeason = num;
+      renderPlayerSeriesDrawer();
+    });
+    playerSeasonBar.appendChild(chip);
+  });
+
+  const episodes = playerSeriesData.seasons[playerSelectedSeason] || [];
+  cdnEpisodesCount.textContent = `${episodes.length} episodes`;
+  playerEpisodesGrid.innerHTML = '';
+
+  const activeSeason = parseInt(currentMovieData?.season, 10);
+  const activeEpisode = parseInt(currentMovieData?.episode, 10);
+
+  episodes.forEach(ep => {
+    const isPlaying = activeSeason === playerSelectedSeason && activeEpisode === ep.episode;
+    const card = document.createElement('button');
+    card.className = `player-ep-card ${isPlaying ? 'active' : ''}`;
+
+    const thumbHtml = ep.thumbnail
+      ? `<div class="player-ep-thumb">
+           <img src="${escapeHtml(ep.thumbnail)}" alt="" loading="lazy" onerror="this.parentElement.style.display='none'" />
+           <span class="player-ep-num">${isPlaying ? '▶ ' : ''}E${ep.episode}</span>
+         </div>`
+      : '';
+
+    card.innerHTML = `
+      ${thumbHtml}
+      <div class="player-ep-body">
+        <div class="player-ep-title" title="${escapeHtml(ep.title)}">
+          ${!ep.thumbnail ? `${isPlaying ? '▶ ' : ''}E${ep.episode} · ` : ''}${escapeHtml(ep.title)}
+        </div>
+        <div class="player-ep-overview">${escapeHtml(ep.overview || 'Click to play episode')}</div>
+      </div>
+    `;
+
+    card.addEventListener('click', () => {
+      playCdnEpisode(playerSeriesData, playerSelectedSeason, ep);
+    });
+
+    playerEpisodesGrid.appendChild(card);
+  });
+}
+
+async function playCdnEpisode(seriesInfo, seasonNumber, ep) {
+  const episodeTitle = `${seriesInfo.title} - S${String(seasonNumber).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}: ${ep.title}`;
+  const servers = await window.api.getEpisodeServers({
+    imdbId: seriesInfo.imdbId,
+    season: seasonNumber,
+    episode: ep.episode
+  });
+
+  playFastWebStream({
+    title: episodeTitle,
+    seriesTitle: seriesInfo.title,
+    type: 'series',
+    imdbId: seriesInfo.imdbId,
+    season: seasonNumber,
+    episode: ep.episode,
+    poster: seriesInfo.poster,
+    background: seriesInfo.background,
+    webServers: servers
+  });
+}
+
+function navigateCdnEpisode(delta) {
+  if (!playerSeriesData || !playerSeriesData.seasons || !currentMovieData) return;
+  const sNum = parseInt(currentMovieData.season, 10) || 1;
+  const eNum = parseInt(currentMovieData.episode, 10) || 1;
+  const currentEps = playerSeriesData.seasons[sNum] || [];
+  const idx = currentEps.findIndex(e => e.episode === eNum);
+  if (idx === -1) return;
+
+  const targetIdx = idx + delta;
+  if (targetIdx >= 0 && targetIdx < currentEps.length) {
+    playCdnEpisode(playerSeriesData, sNum, currentEps[targetIdx]);
+    return;
+  }
+
+  // Cross season boundary if available
+  const seasonKeys = Object.keys(playerSeriesData.seasons)
+    .filter(k => k !== '0')
+    .map(k => parseInt(k, 10))
+    .sort((a, b) => a - b);
+  const sPos = seasonKeys.indexOf(sNum);
+  if (delta > 0 && sPos !== -1 && sPos < seasonKeys.length - 1) {
+    const nextSeason = seasonKeys[sPos + 1];
+    const nextEps = playerSeriesData.seasons[nextSeason] || [];
+    if (nextEps.length > 0) playCdnEpisode(playerSeriesData, nextSeason, nextEps[0]);
+  } else if (delta < 0 && sPos > 0) {
+    const prevSeason = seasonKeys[sPos - 1];
+    const prevEps = playerSeriesData.seasons[prevSeason] || [];
+    if (prevEps.length > 0) playCdnEpisode(playerSeriesData, prevSeason, prevEps[prevEps.length - 1]);
+  }
+}
+
+if (btnCdnPrevEp) btnCdnPrevEp.addEventListener('click', () => navigateCdnEpisode(-1));
+if (btnCdnNextEp) btnCdnNextEp.addEventListener('click', () => navigateCdnEpisode(1));
+
 // ---------------- PLAYER MODES ----------------
 
 // 1. Play Fast Web Stream (CDN)
@@ -909,10 +1148,13 @@ function playFastWebStream(itemData) {
   isPlaybackActive = true;
   isDockedPaused = false;
   pausedIframeSrc = null;
+  cdnStreamDetected = false;
   currentMovieData = itemData;
   currentMovieTitle = itemData.title;
   playerMovieTitle.textContent = itemData.title;
 
+  hidePlayerNotice();
+  if (window.api.resetCdnStream) window.api.resetCdnStream();
   stopTorrentEngine();
 
   switchView('player');
@@ -936,10 +1178,16 @@ function playFastWebStream(itemData) {
   webPlayerFrame.src = itemData.webServers[0].url;
 
   serverSelect.onchange = () => {
+    cdnStreamDetected = false;
+    updateVlcButtonState();
+    hidePlayerNotice();
+    if (window.api.resetCdnStream) window.api.resetCdnStream();
     webPlayerFrame.src = serverSelect.value;
   };
 
+  updateVlcButtonState();
   updateMiniPlayerInfo();
+  setupCdnEpisodesDrawer(itemData);
 
   // Save to Recently Watched
   saveRecentPlayback({
@@ -965,8 +1213,13 @@ async function startTorrentStream({ magnet, title, sizeStr = '-', season, episod
   isPlaybackActive = true;
   isDockedPaused = false;
   pausedIframeSrc = null;
+  cdnStreamDetected = false;
   currentMovieTitle = title;
   playerMovieTitle.textContent = title;
+  hidePlayerNotice();
+  cdnEpisodesDrawer.style.display = 'none';
+  cdnEpisodeNav.style.display = 'none';
+  updateVlcButtonState();
 
   activeTorrentData = {
     magnet,
@@ -1003,6 +1256,7 @@ async function startTorrentStream({ magnet, title, sizeStr = '-', season, episod
     const res = await window.api.startStream({ magnet, title, season, episode, requestedFileIndex: fileIndex });
     activeStreamUrl = res.streamUrl;
     activeTorrentFileIndex = res.activeFileIndex;
+    updateVlcButtonState();
     hudSize.textContent = res.fileSize || sizeStr;
     playerMovieTitle.textContent = `${title} - ${res.fileName}`;
 
@@ -1389,6 +1643,15 @@ window.api.onStreamStats((data) => {
 });
 
 // Event Listeners
+if (brandLogo) {
+  brandLogo.addEventListener('click', () => {
+    if (currentView === 'player' && isPlaybackActive) {
+      btnBackToResults.click();
+    }
+    switchView('home');
+  });
+}
+
 searchButton.addEventListener('click', performSearch);
 searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') performSearch();
@@ -1398,11 +1661,31 @@ btnBackHome.addEventListener('click', () => {
   switchView('home');
 });
 
-btnOpenVLC.addEventListener('click', () => {
-  if (activeStreamUrl) {
-    window.api.openExternalPlayer(activeStreamUrl);
+btnOpenVLC.addEventListener('click', async () => {
+  if (activePlayerMode === 'torrent') {
+    if (activeStreamUrl) {
+      const res = await window.api.openExternalPlayer(activeStreamUrl);
+      if (res && !res.success) {
+        showPlayerNotice(res.error || 'Could not launch VLC.');
+      } else {
+        showPlayerNotice('Opening torrent stream in VLC...', 3000);
+      }
+    } else {
+      showPlayerNotice('Torrent stream is still connecting — wait a moment and try again.');
+    }
+    return;
+  }
+
+  // CDN mode: launch detected HLS/MP4 stream in VLC
+  const res = await window.api.openExternalPlayer({ mode: 'cdn' });
+  if (res && res.success) {
+    showPlayerNotice('Opening detected CDN stream in VLC...', 3500);
   } else {
-    alert('Torrent stream is not ready yet.');
+    showPlayerNotice(
+      (res && res.error) ||
+      'Press Play inside the video player first (wait ~2 seconds) so CineSwarm can detect the stream URL, or switch to Torrent for direct VLC playback.',
+      7000
+    );
   }
 });
 
@@ -1418,14 +1701,14 @@ function escapeHtml(str) {
 
 // Keyboard Shortcuts (Space: Play/Pause, F: Fullscreen, Arrows: Seek, M: Mute)
 window.addEventListener('keydown', (e) => {
-  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
     return;
   }
 
   if (currentView === 'player' || isPlaybackActive) {
     if (e.code === 'Space') {
-      e.preventDefault();
       if (activePlayerMode === 'torrent' && videoPlayer) {
+        e.preventDefault();
         if (videoPlayer.paused) {
           videoPlayer.play().catch(console.warn);
         } else {
@@ -1434,11 +1717,7 @@ window.addEventListener('keydown', (e) => {
       }
     } else if (e.key === 'f' || e.key === 'F') {
       e.preventDefault();
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(console.warn);
-      } else {
-        document.exitFullscreen().catch(console.warn);
-      }
+      toggleFullscreen();
     } else if (e.code === 'ArrowLeft') {
       if (activePlayerMode === 'torrent' && videoPlayer && videoPlayer.duration > 0) {
         e.preventDefault();

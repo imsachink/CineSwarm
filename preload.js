@@ -8,7 +8,13 @@ contextBridge.exposeInMainWorld('api', {
   startStream: (params) => ipcRenderer.invoke('start-stream', params),
   selectTorrentFile: (fileIndex) => ipcRenderer.invoke('select-torrent-file', fileIndex),
   stopStream: () => ipcRenderer.invoke('stop-stream'),
-  openExternalPlayer: (url) => ipcRenderer.invoke('open-external-player', url),
+  resetCdnStream: () => ipcRenderer.invoke('reset-cdn-stream'),
+  openExternalPlayer: (payload) => ipcRenderer.invoke('open-external-player', payload),
+  onCdnStreamDetected: (callback) => {
+    const listener = (_, data) => callback(data);
+    ipcRenderer.on('cdn-stream-detected', listener);
+    return () => ipcRenderer.removeListener('cdn-stream-detected', listener);
+  },
   onStreamStats: (callback) => {
     const listener = (_, data) => callback(data);
     ipcRenderer.on('stream-stats', listener);
